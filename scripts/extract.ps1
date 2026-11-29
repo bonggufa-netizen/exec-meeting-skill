@@ -1,0 +1,347 @@
+﻿<#
+  임원회의 대시보드 - 엑셀 데이터 추출기 (읽기 전용)
+  - 끌로드 폴더의 엑셀을 Excel COM 으로 '읽기 전용' 열람 → data.json 생성
+  - 셀 주소가 아니라 라벨(예: '소계', '주간목표', '거래처')로 위치를 찾으므로 행이 늘어나도 동작
+  사용: powershell -ExecutionPolicy Bypass -File extract.ps1 [-DataDir <폴더>] [-OutJson <경로>] [-ReportDate yyyyMMdd]
+#>
+param(
+  [string]$DataDir = (Join-Path ([Environment]::GetFolderPath('Desktop')) '끌로드'),
+  [string]$OutJson = (Join-Path $env:TEMP 'exec-meeting\data.json'),
+  [string]$ReportDate = ''
+)
+$ErrorActionPreference = 'Stop'
+
+# ---------- 공통 유틸 ----------
+function Get-NextMonday([datetime]$d) { $n = (8 - [int]$d.DayOfWeek) % 7; if ($n -eq 0) { $n = 7 }; $d.Date.AddDays($n) }
+if ($ReportDate) { $rd = [datetime]::ParseExact($ReportDate, 'yyyyMMdd', $null) } else { $rd = Get-NextMonday (Get-Date) }
+
+function Clean($x) {
+  if ($null -eq $x) { return $null }
+  if ($x -is [double] -or $x -is [int]) { if ($x -lt -2000000000) { return $null }; return [double]$x }  # #REF!/#N/A 등 오류값 제거
+  $s = "$x".Trim(); if ($s -eq '' -or $s -eq '-') { return $null }; return $s
+}
+function Num($x) {
+  $c = Clean $x
+  if ($c -is [double]) { return [math]::Round($c, 3) }
+  if ($null -eq $c) { return $null }
+  $d = 0.0; if ([double]::TryParse(($c -replace ',', ''), [ref]$d)) { return [math]::Round($d, 3) }; return $null
+}
+function Txt($x) { $c = Clean $x; if ($null -eq $c) { return '' }; return ("$c" -replace "`r", '').Trim() }
+function Norm($s) { return ("$s" -replace '\s', '') }
+function Get-Grid($ws) {
+  $ur = $ws.UsedRange
+  $r = $ur.Row + $ur.Rows.Count - 1; $c = $ur.Column + $ur.Columns.Count - 1
+  if ($r -lt 2) { $r = 2 }; if ($c -lt 2) { $c = 2 }
+  return , ($ws.Range($ws.Cells(1, 1), $ws.Cells($r, $c)).Value2)
+}
+function G($v, [int]$i, [int]$j) {
+  if ($i -lt 1 -or $j -lt 1 -or $i -gt $v.GetLength(0) -or $j -gt $v.GetLength(1)) { return $null }
+  return $v[$i, $j]
+}
+function Find-Col($v, [int]$row, [string]$text, [int]$from = 1, [switch]$Contains) {
+  if ($row -lt 1) { return 0 }
+  for ($j = [math]::Max(1, $from); $j -le $v.GetLength(1); $j++) {
+    $t = Norm (Txt (G $v $row $j))
+    if ($t -and (($Contains -and $t.Contains($text)) -or $t -eq $text)) { return $j }
+  }
+  return 0
+}
+function Find-Row($v, [int]$col, [string]$text, [int]$from = 1, [switch]$Contains) {
+  for ($i = [math]::Max(1, $from); $i -le $v.GetLength(0); $i++) {
+    $cols = if ($col -gt 0) { @($col) } else { 1..($v.GetLength(1)) }
+    foreach ($j in $cols) {
+      $t = Norm (Txt (G $v $i $j))
+      if ($t -and (($Contains -and $t.Contains($text)) -or $t -eq $text)) { return $i }
+    }
+  }
+  return 0
+}
+function To-DateStr($x) { $n = Num $x; if ($n -and $n -gt 40000 -and $n -lt 60000) { return [DateTime]::FromOADate($n).ToString('yyyy-MM-dd') }; return $null }
+
+# ---------- 임원회의 시트 ('M-D') ----------
+function Parse-ExecSheet($ws, [switch]$Full) {
+  $v = Get-Grid $ws; $nRows = $v.GetLength(0); $nCols = $v.GetLength(1)
+  $o = [ordered]@{ sheet = $ws.Name; title = (Txt (G $v 1 1)); species = @(); weekly = $null; issues = @(); sections = @() }
+
+  $h = Find-Row $v 0 '물량'
+  if ($h -gt 0) {
+    $groups = [ordered]@{ volume = '물량'; sales = '매출액'; price = '판가' }
+    $cols = [ordered]@{}
+    foreach ($k in $groups.Keys) {
+      $b = Find-Col $v $h $groups[$k]
+      if ($b) { $cols[$k] = @{ plan = $b; fc = (Find-Col $v ($h + 1) '예상실적' $b); diff = (Find-Col $v ($h + 1) '차이' $b) } }
+    }
+    $list = @()
+    for ($i = $h + 2; $i -le $nRows; $i++) {
+      $lab = Norm (Txt (G $v $i 1)); if (-not $lab) { continue }
+      if ($lab -eq '주간목표') { break }
+      $row = [ordered]@{ name = $lab }
+      foreach ($k in $cols.Keys) {
+        $c = $cols[$k]
+        $row[$k] = [ordered]@{ plan = (Num (G $v $i $c.plan)); forecast = (Num (G $v $i $c.fc)); diff = (Num (G $v $i $c.diff)) }
+      }
+      $list += [pscustomobject]$row
+      if ($lab -eq '소계') { break }
+    }
+    $o.species = $list
+  }
+
+  $w = Find-Row $v 1 '주간목표'
+  if ($w) {
+    $wk = [ordered]@{ weekly_target = $null; weekly_actual = $null; weekly_diff = $null; cum_target = $null; cum_actual = $null; cum_diff = $null }
+    $seen = 0
+    for ($j = 1; $j -le $nCols; $j++) {
+      $t = Norm (Txt (G $v $w $j)); if (-not $t) { continue }
+      $val = Num (G $v ($w + 1) $j)
+      switch ($t) {
+        '주간목표' { $wk.weekly_target = $val }
+        '주간실적' { $wk.weekly_actual = $val }
+        '누적목표' { $wk.cum_target = $val }
+        '누적실적' { $wk.cum_actual = $val }
+        '차이' { if ($seen -eq 0) { $wk.weekly_diff = $val } else { $wk.cum_diff = $val }; $seen++ }
+      }
+    }
+    $o.weekly = [pscustomobject]$wk
+  }
+
+  if ($Full) {
+    $s = Find-Row $v 1 '금주특이사항' -Contains
+    if ($s) {
+      $hdr = Find-Row $v 1 '구분' ($s + 1); if (-not $hdr) { $hdr = $s + 1 }
+      $cc = Find-Col $v $hdr '내용'; if (-not $cc) { $cc = 3 }
+      $nc = Find-Col $v $hdr '비고'
+      $iss = @()
+      for ($i = $hdr + 1; $i -le $nRows; $i++) {
+        $a = Txt (G $v $i 1)
+        if ($a -match '^\s*\d+\.\s') { break }
+        $c = Txt (G $v $i $cc)
+        if (-not $a -and -not $c) { continue }
+        $iss += [pscustomobject][ordered]@{ category = ($a -replace "`n", ' '); content = $c; note = $(if ($nc) { Txt (G $v $i $nc) } else { '' }) }
+      }
+      $o.issues = $iss
+    }
+    # 3. 이후 섹션(금월 물량 흐름, 물량증대 활동 등) - 있는 경우만
+    $secs = @(); $cur = $null
+    for ($i = [math]::Max(1, $s); $i -le $nRows; $i++) {
+      $a = Txt (G $v $i 1)
+      if ($a -match '^\s*([3-9])\.\s') { if ($cur) { $secs += [pscustomobject]$cur }; $cur = [ordered]@{ title = $a; rows = @() }; continue }
+      if ($cur) {
+        $cells = @(); for ($j = 1; $j -le $nCols; $j++) { $t = Txt (G $v $i $j); if ($t) { $cells += $t } }
+        if ($cells.Count) { $cur.rows += ($cells -join ' | ') }
+      }
+    }
+    if ($cur) { $secs += [pscustomobject]$cur }
+    $o.sections = $secs
+  }
+  return [pscustomobject]$o
+}
+
+# ---------- 사업부문 주간단위실적 ('N주차') ----------
+function Parse-Division($ws) {
+  $v = Get-Grid $ws; $nRows = $v.GetLength(0); $nCols = $v.GetLength(1)
+  $o = [ordered]@{ sheet = $ws.Name; title = (Txt (G $v 2 2)); as_of = $null; elapsed_days = $null; prev_label = ''; owners = @(); total = $null; accounts = @(); new_biz = @() }
+
+  # 1. 경영계획대비 실적 (팀/담당자/축종)
+  $b1 = Find-Row $v 0 '경영계획대비' -Contains
+  $h = Find-Row $v 0 '담당자' $b1; $sub = $h + 1
+  for ($j = 1; $j -le $nCols; $j++) { $n = Num (G $v $b1 $j); if ($n -and $n -ge 1 -and $n -le 31) { $o.elapsed_days = $n } }
+  $cTeam = Find-Col $v $h '구분'; $cOwner = Find-Col $v $h '담당자'; $cSp = Find-Col $v $h '축종'
+  $cBiz = Find-Col $v $sub '경영계획'; $cPlan = Find-Col $v $sub '계획'; $cAct = Find-Col $v $sub '실적'; $cFc = Find-Col $v $sub '예상실적'
+  $o.as_of = To-DateStr (G $v $h $cAct)
+  $team = ''; $owner = ''; $rows = @(); $end1 = $sub
+  for ($i = $sub + 1; $i -le $nRows; $i++) {
+    $t = Txt (G $v $i $cTeam); $ow = Txt (G $v $i $cOwner); $sp = Norm (Txt (G $v $i $cSp))
+    if ((Norm $t) -eq '합계') {
+      $o.total = [pscustomobject][ordered]@{ biz_plan = (Num (G $v $i $cBiz)); plan = (Num (G $v $i $cPlan)); actual = (Num (G $v $i $cAct)); forecast = (Num (G $v $i $cFc)) }
+      $end1 = $i; break
+    }
+    if ($t) { $team = $t }; if ($ow) { $owner = $ow }
+    if (-not $sp) { continue }
+    $rows += [pscustomobject][ordered]@{ team = $team; owner = $owner; species = $sp; biz_plan = (Num (G $v $i $cBiz)); plan = (Num (G $v $i $cPlan)); actual = (Num (G $v $i $cAct)); forecast = (Num (G $v $i $cFc)) }
+  }
+  $o.owners = $rows
+
+  # 2. 거래처별 예상물량 + 특이사항
+  $h2 = Find-Row $v 0 '거래처' $end1
+  if ($h2) {
+    $s2 = $h2 + 1
+    $cT = Find-Col $v $h2 '구분'; $cO = Find-Col $v $h2 '담당자'; $cA = Find-Col $v $h2 '거래처'; $cN = Find-Col $v $h2 '특이사항'
+    $cPrev = Find-Col $v $s2 '실적'; $cP = Find-Col $v $s2 '계획'; $cAc = Find-Col $v $s2 '실적' ($cP + 1); $cF = Find-Col $v $s2 '예상실적'; $cD = Find-Col $v $s2 '차이'
+    $o.prev_label = Txt (G $v $h2 $cPrev)
+    $team = ''; $owner = ''; $acc = @(); $end2 = $s2
+    for ($i = $s2 + 1; $i -le $nRows; $i++) {
+      $t = Txt (G $v $i $cT)
+      if ((Norm $t).Contains('사업부문')) { $end2 = $i; break }
+      $ow = Txt (G $v $i $cO)
+      if ($t) { $team = $t }
+      if ($ow -and (Norm $ow) -notin @('소계', '팀합계')) { $owner = $ow }
+      $a = Txt (G $v $i $cA); if (-not $a) { continue }
+      $p = Num (G $v $i $cP); $f = Num (G $v $i $cF); $d = Num (G $v $i $cD)
+      if ($null -eq $d -and $null -ne $p -and $null -ne $f) { $d = [math]::Round($f - $p, 3) }
+      $acc += [pscustomobject][ordered]@{ team = $team; owner = $owner; species = (Norm (Txt (G $v $i 1))); account = $a; prev = (Num (G $v $i $cPrev)); plan = $p; actual = (Num (G $v $i $cAc)); forecast = $f; diff = $d; note = $(if ($cN) { Txt (G $v $i $cN) } else { '' }) }
+    }
+    $o.accounts = $acc
+
+    # 3. 금주 신규활동 / 익주 계획
+    $h3 = Find-Row $v 0 '금주신규활동' $end2 -Contains
+    if ($h3) {
+      $s3 = $h3 + 1
+      $cO3 = Find-Col $v $h3 '담당자'; $cA3 = Find-Col $v $s3 '거래처명'; $cTg = Find-Col $v $s3 '목표물량'; $cPg = Find-Col $v $s3 '진행사항'
+      $cNA = Find-Col $v $s3 '거래처명' ($cA3 + 1); $cNP = Find-Col $v $s3 '활동계획' -Contains
+      $owner = ''; $nb = @()
+      for ($i = $s3 + 1; $i -le $nRows; $i++) {
+        $ow = Txt (G $v $i $cO3); $nO = Norm $ow
+        if ($nO -eq '소계' -or (Norm (Txt (G $v $i 2))).Contains('사업부문')) { break }
+        if ($ow) { $owner = $ow }
+        $a = Txt (G $v $i $cA3); if ((Norm $a) -eq '합계') { continue }
+        $pg = Txt (G $v $i $cPg); $na = $(if ($cNA) { Txt (G $v $i $cNA) } else { '' }); $np = $(if ($cNP) { Txt (G $v $i $cNP) } else { '' })
+        if (-not ($a -or $pg -or $na -or $np)) { continue }
+        $nb += [pscustomobject][ordered]@{ owner = $owner; account = $a; target = (Num (G $v $i $cTg)); progress = $pg; next_account = $na; next_plan = $np }
+      }
+      $o.new_biz = $nb
+    }
+  }
+  return [pscustomobject]$o
+}
+
+# ---------- 실행 ----------
+$out = [ordered]@{
+  generated_at = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+  report_date = $rd.ToString('yyyyMMdd')
+  report_date_label = $rd.ToString('yyyy-MM-dd') + ' (월)'
+  data_dir = $DataDir
+  sources = @(); exec = $null; trend = @(); division = $null; team_notes = @(); warnings = @()
+}
+$warn = New-Object System.Collections.ArrayList
+
+$files = @(Get-ChildItem -LiteralPath $DataDir -Filter *.xlsx | Where-Object { $_.Name -notlike '~$*' })
+if (-not $files.Count) { throw "엑셀 파일이 없습니다: $DataDir" }
+$execFile = $files | Where-Object { $_.Name -like '*임원회의*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$divFile = $files | Where-Object { $_.Name -like '*실적(사업부문)*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$teamFiles = @($files | Where-Object { $_.Name -like '*실적*' -and $_.FullName -ne $divFile.FullName -and $_.FullName -ne $execFile.FullName })
+
+foreach ($f in $files) {
+  $role = if ($execFile -and $f.FullName -eq $execFile.FullName) { 'exec' } elseif ($divFile -and $f.FullName -eq $divFile.FullName) { 'division' } elseif ($teamFiles.FullName -contains $f.FullName) { 'team' } else { 'other' }
+  $out.sources += [pscustomobject][ordered]@{ name = $f.Name; modified = $f.LastWriteTime.ToString('yyyy-MM-dd HH:mm'); role = $role }
+  if (($rd - $f.LastWriteTime).TotalDays -gt 8) { [void]$warn.Add("갱신 지연: '$($f.Name)' 최종수정 $($f.LastWriteTime.ToString('yyyy-MM-dd')) (보고일 기준 8일 초과)") }
+}
+if (-not $execFile) { [void]$warn.Add("'임원회의' 엑셀을 찾지 못했습니다.") }
+if (-not $divFile) { [void]$warn.Add("'주간단위실적(사업부문)' 엑셀을 찾지 못했습니다.") }
+
+$xl = New-Object -ComObject Excel.Application
+$xl.Visible = $false; $xl.DisplayAlerts = $false; $xl.ScreenUpdating = $false
+try { $xl.AskToUpdateLinks = $false } catch {}
+try {
+  if ($execFile) {
+    $wb = $xl.Workbooks.Open($execFile.FullName, 0, $true)   # UpdateLinks=0, ReadOnly=true
+    $target = "$($rd.Month)-$($rd.Day)"
+    $sheets = @(); foreach ($s in $wb.Worksheets) { if ($s.Name -match '^\d{1,2}-\d{1,2}$') { $sheets += $s } }
+    $latest = $sheets | Where-Object { $_.Name -eq $target } | Select-Object -First 1
+    if (-not $latest) { $latest = $sheets[-1]; [void]$warn.Add("임원회의 엑셀에 '$target' 시트가 없어 마지막 시트 '$($latest.Name)'를 사용했습니다.") }
+    $out.exec = Parse-ExecSheet $latest -Full
+    # 전주(직전 회의) 시트
+    $li = [array]::IndexOf(@($sheets | ForEach-Object { $_.Name }), $latest.Name)
+    if ($li -gt 0) { $prevExec = Parse-ExecSheet $sheets[$li - 1] -Full } else { $prevExec = $null; [void]$warn.Add("전주 비교 불가: 임원회의 엑셀에 이전 시트가 없습니다.") }
+    foreach ($s in $sheets) {
+      $p = Parse-ExecSheet $s
+      $sub = $p.species | Where-Object { $_.name -eq '소계' } | Select-Object -First 1
+      $out.trend += [pscustomobject][ordered]@{
+        sheet = $s.Name; title = $p.title
+        vol_plan = $sub.volume.plan; vol_fc = $sub.volume.forecast
+        sales_plan = $sub.sales.plan; sales_fc = $sub.sales.forecast
+        price_plan = $sub.price.plan; price_fc = $sub.price.forecast
+        cum_target = $p.weekly.cum_target; cum_actual = $p.weekly.cum_actual
+      }
+      if ($s.Name -eq $latest.Name) { break }
+    }
+    $wb.Close($false)
+  }
+  if ($divFile) {
+    $wb = $xl.Workbooks.Open($divFile.FullName, 0, $true)
+    $wk = @(); foreach ($s in $wb.Worksheets) { if ($s.Name -match '\d+\s*주차') { $wk += $s } }
+    # 회의일 직전 토요일이 속한 주차 시트 선택 (예: 11/30 회의 → 11/28 → 4주차)
+    $sat = $rd.AddDays(-2); $wn = [math]::Ceiling($sat.Day / 7)
+    $idx = -1
+    for ($k = 0; $k -lt $wk.Count; $k++) { if ($wk[$k].Name -match "(^|\D)$wn\s*주차") { $idx = $k } }
+    if ($wk.Count -and $idx -lt 0) { $idx = $wk.Count - 1; [void]$warn.Add("사업부문 엑셀에 '$wn주차' 시트가 없어 '$($wk[$idx].Name)'를 사용했습니다.") }
+    if ($idx -ge 0) {
+      $out.division = Parse-Division $wk[$idx]
+      if ($idx -gt 0) { $prevDiv = Parse-Division $wk[$idx - 1] } else { $prevDiv = $null; [void]$warn.Add("전주 비교 제한: 사업부문 엑셀에 이전 주차 시트가 없습니다(월초). 임원회의 전주 시트만 비교합니다.") }
+    } else { [void]$warn.Add("사업부문 엑셀에 'N주차' 시트가 없습니다.") }
+    $wb.Close($false)
+  }
+  foreach ($f in $teamFiles) {
+    $wb = $xl.Workbooks.Open($f.FullName, 0, $true)
+    foreach ($s in $wb.Worksheets) {
+      if ($s.Name -like '*특이*') {
+        $v = Get-Grid $s; $texts = @()
+        for ($i = 1; $i -le $v.GetLength(0); $i++) { for ($j = 1; $j -le $v.GetLength(1); $j++) { $t = Txt (G $v $i $j); if ($t.Length -ge 15 -and $texts -notcontains $t) { $texts += $t } } }
+        if ($texts.Count) { $out.team_notes += [pscustomobject][ordered]@{ file = $f.Name; sheet = $s.Name; texts = $texts } }
+      }
+    }
+    $wb.Close($false)
+  }
+}
+finally {
+  $xl.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xl); [GC]::Collect()
+}
+
+# 교차검증: 사업부문 합계 예상 vs 임원회의 소계 예상
+if ($out.exec -and $out.division -and $out.division.total) {
+  $sub = $out.exec.species | Where-Object { $_.name -eq '소계' } | Select-Object -First 1
+  $a = $sub.volume.forecast; $b = $out.division.total.forecast
+  if ($a -and $b -and [math]::Abs($a - $b) / $a -gt 0.003) {
+    [void]$warn.Add(("물량 불일치: 임원회의 소계 예상 {0:N0}톤 vs 사업부문 합계 예상 {1:N0}톤 (차 {2:N0}톤)" -f $a, $b, ($a - $b)))
+  }
+}
+
+# ---------- 전주 대비 (WoW) ----------
+function Sub-Of($e) { if ($e) { $e.species | Where-Object { $_.name -eq '소계' } | Select-Object -First 1 } }
+function Dlt($a, $b) { if ($null -ne $a -and $null -ne $b) { return [math]::Round($a - $b, 3) }; return $null }
+if ($prevExec) {
+  $c = Sub-Of $out.exec; $p = Sub-Of $prevExec
+  $sp = @()
+  foreach ($r in $out.exec.species) {
+    $q = $prevExec.species | Where-Object { $_.name -eq $r.name } | Select-Object -First 1
+    $sp += [pscustomobject][ordered]@{ name = $r.name; vol_prev = $q.volume.forecast; vol_chg = (Dlt $r.volume.forecast $q.volume.forecast); sales_chg = (Dlt $r.sales.forecast $q.sales.forecast); price_chg = (Dlt $r.price.forecast $q.price.forecast) }
+  }
+  $curCats = @($out.exec.issues | ForEach-Object { Norm $_.category }); $preCats = @($prevExec.issues | ForEach-Object { Norm $_.category })
+  $wow = [ordered]@{
+    prev_exec_sheet = $prevExec.sheet
+    vol_prev = $p.volume.forecast; vol_chg = (Dlt $c.volume.forecast $p.volume.forecast)
+    sales_prev = $p.sales.forecast; sales_chg = (Dlt $c.sales.forecast $p.sales.forecast)
+    price_prev = $p.price.forecast; price_chg = (Dlt $c.price.forecast $p.price.forecast)
+    species = $sp
+    issues_new = @($out.exec.issues | Where-Object { $preCats -notcontains (Norm $_.category) } | ForEach-Object { $_.category })
+    issues_gone = @($prevExec.issues | Where-Object { $curCats -notcontains (Norm $_.category) } | ForEach-Object { $_.category })
+    prev_issues = @($prevExec.issues)
+    prev_div_sheet = $null; owners = @(); accounts_all = @(); accounts_up = @(); accounts_down = @(); accounts_new = @(); accounts_gone = @()
+  }
+  if ($prevDiv -and $out.division) {
+    $wow.prev_div_sheet = $prevDiv.sheet
+    foreach ($o in ($out.division.owners | Where-Object { $_.species -eq '합계' })) {
+      $q = $prevDiv.owners | Where-Object { $_.species -eq '합계' -and $_.owner -eq $o.owner } | Select-Object -First 1
+      $pp = $(if ($q -and $q.plan) { [math]::Round($q.forecast / $q.plan * 100, 1) } else { $null })
+      $wow.owners += [pscustomobject][ordered]@{ owner = $o.owner; fc_prev = $q.forecast; fc_chg = (Dlt $o.forecast $q.forecast); pct_prev = $pp }
+    }
+    $pm = @{}; foreach ($a in $prevDiv.accounts) { $pm[$a.owner + '|' + $a.account] = $a }
+    $cm = @{}; foreach ($a in $out.division.accounts) { $cm[$a.owner + '|' + $a.account] = $a }
+    $chg = @()
+    foreach ($k in $cm.Keys) {
+      $a = $cm[$k]
+      if ($pm.ContainsKey($k)) { $d = Dlt $a.forecast $pm[$k].forecast; if ($null -ne $d) { $chg += [pscustomobject][ordered]@{ owner = $a.owner; account = $a.account; fc_prev = $pm[$k].forecast; fc = $a.forecast; chg = $d } } }
+      elseif ($a.forecast) { $wow.accounts_new += "$($a.account)($($a.owner))" }
+    }
+    foreach ($k in $pm.Keys) { if (-not $cm.ContainsKey($k) -and $pm[$k].forecast) { $wow.accounts_gone += "$($pm[$k].account)($($pm[$k].owner))" } }
+    $wow.accounts_all = @($chg)
+    $wow.accounts_up = @($chg | Sort-Object chg -Descending | Select-Object -First 5)
+    $wow.accounts_down = @($chg | Sort-Object chg | Select-Object -First 5)
+  }
+  $out.wow = [pscustomobject]$wow
+}
+$out.warnings = @($warn)
+
+$dir = Split-Path $OutJson -Parent; if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force $dir | Out-Null }
+$json = [pscustomobject]$out | ConvertTo-Json -Depth 12
+[IO.File]::WriteAllText($OutJson, $json, (New-Object Text.UTF8Encoding $true))
+Write-Output "OK data.json -> $OutJson (report_date=$($out.report_date), warnings=$($warn.Count))"
