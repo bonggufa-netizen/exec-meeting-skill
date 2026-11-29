@@ -167,6 +167,7 @@
   .foot{position:absolute;left:22px;right:22px;bottom:9px;display:flex;gap:8px;align-items:center;font-size:11.5px;color:var(--ink2);border-top:1px solid var(--line);padding-top:5px}
   .foot .pg{margin-left:auto;font-variant-numeric:tabular-nums}
   .foot .warn{color:var(--r);font-weight:600}
+  .foot .note{color:#8a5a00}
 
   @media print{
     @page{size:A4 landscape;margin:0}
@@ -319,7 +320,8 @@
 
   /* 하단 */
   var W=arr(D.warnings),q=I&&I.quality&&I.quality.score?' · 내용 품질점수 '+esc(I.quality.score)+'/10':'';
-  function foot(id,pg){$(id).innerHTML='<i class="lamp '+(W.length?'r':'g')+'"></i>'+(W.length?'<span class="warn">'+esc(W.join(' | '))+'</span>':'<span>데이터 점검 이상 없음</span>')+
+  var WR=W.filter(function(x){return String(x).indexOf('참고')!==0}), lampC=WR.length?'r':(W.length?'a':'g');
+  function foot(id,pg){$(id).innerHTML='<i class="lamp '+lampC+'"></i>'+(W.length?'<span class="'+(WR.length?'warn':'note')+'">'+esc(W.join(' | '))+'</span>':'<span>데이터 점검 이상 없음</span>')+
     '<span>· 엑셀 '+arr(D.sources).length+'개 분석'+q+'</span><span class="pg">'+pg+' / 2</span>'}
   foot('f1',1);foot('f2',2);
 

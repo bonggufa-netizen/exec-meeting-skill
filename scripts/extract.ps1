@@ -291,7 +291,7 @@ if ($out.exec -and $out.division -and $out.division.total) {
   $sub = $out.exec.species | Where-Object { $_.name -eq '소계' } | Select-Object -First 1
   $a = $sub.volume.forecast; $b = $out.division.total.forecast
   if ($a -and $b -and [math]::Abs($a - $b) / $a -gt 0.003) {
-    [void]$warn.Add(("물량 불일치: 임원회의 소계 예상 {0:N0}톤 vs 사업부문 합계 예상 {1:N0}톤 (차 {2:N0}톤)" -f $a, $b, ($a - $b)))
+    [void]$warn.Add(("참고: 물량은 임원회의 기준 {0:N0}톤 적용 (사업부문 합계 {1:N0}톤, 차 {2:N0}톤)" -f $a, $b, ($a - $b)))
   }
 }
 

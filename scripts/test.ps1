@@ -50,7 +50,7 @@ foreach ($pair in @(@('이번주', $C, $rd), @('전주', $P, $pd))) {
     $at = ($d.division.accounts | ForEach-Object { $_.forecast } | Measure-Object -Sum).Sum
     Chk "D7-$tag" "$tag 거래처 합 ≈ 사업부문 합계(±2%)" 'WARN' (Near $at $d.division.total.forecast 2) ("거래처 합 {0:N0} / 합계 {1:N0}" -f $at, $d.division.total.forecast)
     Chk "D8-$tag" "$tag 거래처·특이사항 추출" 'FAIL' (@($d.division.accounts).Count -ge 20) ("거래처 {0}개, 특이사항 {1}건" -f @($d.division.accounts).Count, @($d.division.accounts | Where-Object { $_.note }).Count)
-    Chk "D9-$tag" "$tag 임원회의 vs 사업부문 물량 일치(±0.3%)" 'WARN' (Near $d.division.total.forecast $sub.volume.forecast 0.3) ("{0:N0} vs {1:N0}" -f $sub.volume.forecast, $d.division.total.forecast)
+    Chk "D9-$tag" "$tag 임원회의 vs 사업부문 물량 차이(±0.3%, 임원회의 우선)" 'WARN' (Near $d.division.total.forecast $sub.volume.forecast 0.3) ("{0:N0} vs {1:N0}" -f $sub.volume.forecast, $d.division.total.forecast)
   } else { Chk "D6-$tag" "$tag 사업부문 데이터" 'FAIL' $false '사업부문 주차 시트 없음' }
 }
 
