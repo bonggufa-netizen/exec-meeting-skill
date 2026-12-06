@@ -15,6 +15,16 @@ $ErrorActionPreference = 'Stop'
 function Get-NextMonday([datetime]$d) { $n = (8 - [int]$d.DayOfWeek) % 7; if ($n -eq 0) { $n = 7 }; $d.Date.AddDays($n) }
 if ($ReportDate) { $rd = [datetime]::ParseExact($ReportDate, 'yyyyMMdd', $null) } else { $rd = Get-NextMonday (Get-Date) }
 
+# 주별 폴더 방식 (2026-12-06): 끌로드\<회의일 yyyyMMdd>\ 에 그 주 엑셀을 넣는다. 폴더가 있으면 그 폴더를 사용하고, 보고서도 그 폴더에 저장된다(render.ps1).
+# 전주 폴더(보고일-7일)는 월초 전주 비교(이전 달 사업부문 엑셀)에 사용.
+$RootDir = $DataDir
+$PrevDir = $null
+$wkDir = Join-Path $RootDir $rd.ToString('yyyyMMdd')
+$UsedWeekDir = $false
+if (Test-Path -LiteralPath $wkDir -PathType Container) { $DataDir = $wkDir; $UsedWeekDir = $true }
+$pwDir = Join-Path $RootDir $rd.AddDays(-7).ToString('yyyyMMdd')
+if (Test-Path -LiteralPath $pwDir -PathType Container) { $PrevDir = $pwDir } elseif ($DataDir -ne $RootDir) { $PrevDir = $RootDir }
+
 function Clean($x) {
   if ($null -eq $x) { return $null }
   if ($x -is [double] -or $x -is [int]) { if ($x -lt -2000000000) { return $null }; return [double]$x }  # #REF!/#N/A 등 오류값 제거
@@ -210,12 +220,16 @@ $out = [ordered]@{
   report_date = $rd.ToString('yyyyMMdd')
   report_date_label = $rd.ToString('yyyy-MM-dd') + ' (월)'
   data_dir = $DataDir
+  data_root = $RootDir
+  week_folder = $(if ($UsedWeekDir) { $rd.ToString('yyyyMMdd') } else { '' })
+  prev_folder = $(if ($PrevDir) { $PrevDir } else { '' })
   sources = @(); exec = $null; trend = @(); division = $null; team_notes = @(); warnings = @()
 }
 $warn = New-Object System.Collections.ArrayList
+if (-not $UsedWeekDir) { [void]$warn.Add(("주별 폴더 '{0}'가 없어 끌로드 폴더 바로 아래 엑셀을 사용했습니다." -f $rd.ToString('yyyyMMdd'))) }
 
 $files = @(Get-ChildItem -LiteralPath $DataDir -Filter *.xlsx | Where-Object { $_.Name -notlike '~$*' })
-if (-not $files.Count) { throw "엑셀 파일이 없습니다: $DataDir" }
+if (-not $files.Count) { throw ("엑셀 파일이 없습니다. 회의일 폴더 '{0}'를 만들고 그 주 엑셀을 넣어 주세요." -f $wkDir) }
 $execFile = $files | Where-Object { $_.Name -like '*임원회의*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $divFile = $files | Where-Object { $_.Name -like '*실적(사업부문)*' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $teamFiles = @($files | Where-Object { $_.Name -like '*실적*' -and $_.FullName -ne $divFile.FullName -and $_.FullName -ne $execFile.FullName })
@@ -255,6 +269,24 @@ try {
       if ($s.Name -eq $latest.Name) { break }
     }
     $wb.Close($false)
+    # 전주 비교 기준 = 지난주 회의에 보고된 원본(전주 폴더의 임원회의 엑셀). 이번 파일의 같은 시트가 사후 수정됐으면 참고로 남긴다.
+    if ($prevExec -and $PrevDir) {
+      $pef = Get-ChildItem -LiteralPath $PrevDir -Filter *.xlsx | Where-Object { $_.Name -notlike '~$*' -and $_.Name -like '*임원회의*' -and $_.FullName -ne $execFile.FullName } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+      if ($pef) {
+        $wb = $xl.Workbooks.Open($pef.FullName, 0, $true)
+        $ps0 = $null; foreach ($s in $wb.Worksheets) { if ($s.Name -eq $prevExec.sheet) { $ps0 = $s } }
+        if ($ps0) {
+          $orig = Parse-ExecSheet $ps0 -Full
+          $a0 = ($orig.species | Where-Object { $_.name -eq '소계' } | Select-Object -First 1).volume.forecast
+          $b0 = ($prevExec.species | Where-Object { $_.name -eq '소계' } | Select-Object -First 1).volume.forecast
+          if ($null -ne $a0 -and $null -ne $b0 -and [math]::Abs($a0 - $b0) -ge 0.5) {
+            [void]$warn.Add(("참고: 전주 '{0}' 시트가 이번 파일에서 수정됨(예상물량 {1:N0}→{2:N0}톤). 전주 대비는 지난주 보고본 기준" -f $prevExec.sheet, $a0, $b0))
+          }
+          $prevExec = $orig
+        }
+        $wb.Close($false)
+      }
+    }
   }
   if ($divFile) {
     $wb = $xl.Workbooks.Open($divFile.FullName, 0, $true)
@@ -266,9 +298,23 @@ try {
     if ($wk.Count -and $idx -lt 0) { $idx = $wk.Count - 1; [void]$warn.Add("사업부문 엑셀에 '$wn주차' 시트가 없어 '$($wk[$idx].Name)'를 사용했습니다.") }
     if ($idx -ge 0) {
       $out.division = Parse-Division $wk[$idx]
-      if ($idx -gt 0) { $prevDiv = Parse-Division $wk[$idx - 1] } else { $prevDiv = $null; [void]$warn.Add("전주 비교 제한: 사업부문 엑셀에 이전 주차 시트가 없습니다(월초). 임원회의 전주 시트만 비교합니다.") }
+      if ($idx -gt 0) { $prevDiv = Parse-Division $wk[$idx - 1] } else { $prevDiv = $null }
     } else { [void]$warn.Add("사업부문 엑셀에 'N주차' 시트가 없습니다.") }
     $wb.Close($false)
+    # 월초(1주차): 전주 폴더의 이전 달 사업부문 엑셀에서 전주 주차 시트를 찾는다
+    if ($out.division -and -not $prevDiv) {
+      $pf = $null
+      if ($PrevDir) { $pf = Get-ChildItem -LiteralPath $PrevDir -Filter *.xlsx | Where-Object { $_.Name -notlike '~$*' -and $_.Name -like '*실적(사업부문)*' -and $_.FullName -ne $divFile.FullName } | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
+      if ($pf) {
+        $wb = $xl.Workbooks.Open($pf.FullName, 0, $true)
+        $pw = @(); foreach ($s in $wb.Worksheets) { if ($s.Name -match '\d+\s*주차') { $pw += $s } }
+        $psat = $rd.AddDays(-9); $pwn = [math]::Ceiling($psat.Day / 7); $pi = -1
+        for ($k = 0; $k -lt $pw.Count; $k++) { if ($pw[$k].Name -match "(^|\D)$pwn\s*주차") { $pi = $k } }
+        if ($pi -ge 0) { $prevDiv = Parse-Division $pw[$pi]; $prevDiv.sheet = "$($pf.Name) / $($pw[$pi].Name)" }
+        $wb.Close($false)
+      }
+      if (-not $prevDiv) { [void]$warn.Add("전주 비교 제한: 사업부문 전주 주차 시트를 찾지 못했습니다(월초). 임원회의 전주 시트만 비교합니다.") }
+    }
   }
   foreach ($f in $teamFiles) {
     $wb = $xl.Workbooks.Open($f.FullName, 0, $true)
