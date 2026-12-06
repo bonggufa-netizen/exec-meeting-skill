@@ -214,6 +214,51 @@ function Parse-Division($ws) {
   return [pscustomobject]$o
 }
 
+# ---------- 보정 파일 (보정.csv) ----------
+# 원본 엑셀의 입력 오류를 원본을 건드리지 않고 바로잡는다.
+# 위치: 끌로드\보정.csv (상시, '월'로 적용 달 지정) + 끌로드\<회의일>\보정.csv (그 주만)
+# 열: 월(yyyy-MM, 비우면 항상) | 담당자(비우면 이름만으로 찾음) | 거래처 | 항목(계획·예상·실적·전월·축종) | 값 | 사유
+$CorrFieldMap = @{ '계획' = 'plan'; '예상' = 'forecast'; '실적' = 'actual'; '전월' = 'prev'; '축종' = 'species' }
+function Read-Corrections([string[]]$paths) {
+  $list = @()
+  foreach ($cp in $paths) {
+    if (-not $cp -or -not (Test-Path -LiteralPath $cp)) { continue }
+    foreach ($r in @(Import-Csv -LiteralPath $cp -Encoding UTF8)) {
+      $acc = "$($r.'거래처')".Trim(); if (-not $acc) { continue }
+      $list += [pscustomobject]@{ month = "$($r.'월')".Trim(); owner = "$($r.'담당자')".Trim(); account = $acc; field = "$($r.'항목')".Trim(); value = "$($r.'값')".Trim(); reason = "$($r.'사유')".Trim(); file = (Split-Path $cp -Leaf); folder = (Split-Path (Split-Path $cp -Parent) -Leaf) }
+    }
+  }
+  return , $list
+}
+function Apply-Corrections($div, [string]$month, $corr) {
+  $applied = @()
+  if (-not $div -or -not $corr) { return $applied }
+  foreach ($c in $corr) {
+    if ($c.month -and $c.month -ne $month) { continue }
+    $f = $CorrFieldMap[$c.field]
+    if (-not $f) { [void]$warn.Add("보정.csv: 알 수 없는 항목 '$($c.field)' ($($c.account)) — 계획·예상·실적·전월·축종 중 하나") ; continue }
+    $hits = @($div.accounts | Where-Object { (Norm $_.account) -eq (Norm $c.account) -and (-not $c.owner -or (Norm $_.owner) -eq (Norm $c.owner)) })
+    if ($hits.Count -ne 1) { [void]$warn.Add(("보정.csv: '{0}{1}' 거래처를 {2} — 보정 미적용" -f $(if ($c.owner) { "$($c.owner)/" } else { '' }), $c.account, $(if ($hits.Count) { "$($hits.Count)곳에서 찾음(담당자 지정 필요)" } else { '찾지 못함' }))); continue }
+    $a = $hits[0]; $old = $a.$f
+    if ($f -eq 'species') { $a.species = (Norm $c.value) }
+    else {
+      $nv = Num $c.value
+      if ($null -eq $nv) { [void]$warn.Add("보정.csv: '$($c.account)' $($c.field) 값 '$($c.value)'이 숫자가 아님 — 보정 미적용"); continue }
+      $d = $nv - $(if ($null -ne $old) { $old } else { 0 })
+      $a.$f = $nv
+      if ($f -in @('plan', 'forecast', 'actual')) {
+        $o = $div.owners | Where-Object { $_.owner -eq $a.owner -and $_.species -eq '합계' } | Select-Object -First 1
+        if ($o) { $o.$f = [math]::Round($(if ($null -ne $o.$f) { $o.$f } else { 0 }) + $d, 3) }
+        if ($div.total) { $div.total.$f = [math]::Round($(if ($null -ne $div.total.$f) { $div.total.$f } else { 0 }) + $d, 3) }
+      }
+      if ($null -ne $a.plan -and $null -ne $a.forecast) { $a.diff = [math]::Round($a.forecast - $a.plan, 3) }
+    }
+    $cur = @(); if ($a.PSObject.Properties['corrected']) { $cur = @($a.corrected) }
+    $a | Add-Member -NotePropertyName corrected -NotePropertyValue @($cur + $f) -Force
+    $applied += [pscustomobject][ordered]@{ owner = $a.owner; account = $a.account; field = $c.field; from = $old; to = $c.value; reason = $c.reason; source = "$($c.folder)\$($c.file)" }
+  }
+  return $applied
+}
 # ---------- 실행 ----------
 $out = [ordered]@{
   generated_at = (Get-Date).ToString('yyyy-MM-dd HH:mm')
@@ -223,7 +268,7 @@ $out = [ordered]@{
   data_root = $RootDir
   week_folder = $(if ($UsedWeekDir) { $rd.ToString('yyyyMMdd') } else { '' })
   prev_folder = $(if ($PrevDir) { $PrevDir } else { '' })
-  sources = @(); exec = $null; trend = @(); division = $null; team_notes = @(); warnings = @()
+  sources = @(); corrections = @(); exec = $null; trend = @(); division = $null; team_notes = @(); warnings = @()
 }
 $warn = New-Object System.Collections.ArrayList
 if (-not $UsedWeekDir) { [void]$warn.Add(("주별 폴더 '{0}'가 없어 끌로드 폴더 바로 아래 엑셀을 사용했습니다." -f $rd.ToString('yyyyMMdd'))) }
@@ -316,6 +361,12 @@ try {
       if (-not $prevDiv) { [void]$warn.Add("전주 비교 제한: 사업부문 전주 주차 시트를 찾지 못했습니다(월초). 임원회의 전주 시트만 비교합니다.") }
     }
   }
+  # 보정 적용 (이번 주 / 전주 각각 해당 달 기준)
+  $corrCur = Read-Corrections @((Join-Path $RootDir '보정.csv'), $(if ($UsedWeekDir) { Join-Path $DataDir '보정.csv' } else { $null }))
+  $corrPrev = Read-Corrections @((Join-Path $RootDir '보정.csv'), $(if ($PrevDir -and $PrevDir -ne $RootDir) { Join-Path $PrevDir '보정.csv' } else { $null }))
+  $out.corrections = @(Apply-Corrections $out.division $rd.AddDays(-2).ToString('yyyy-MM') $corrCur)
+  [void](Apply-Corrections $prevDiv $rd.AddDays(-9).ToString('yyyy-MM') $corrPrev)
+  if ($out.corrections.Count) { [void]$warn.Add(("참고: 보정 {0}건 적용 ({1})" -f $out.corrections.Count, (($out.corrections | ForEach-Object { "$($_.account) $($_.field) $($_.from)→$($_.to)" }) -join ', '))) }
   foreach ($f in $teamFiles) {
     $wb = $xl.Workbooks.Open($f.FullName, 0, $true)
     foreach ($s in $wb.Worksheets) {

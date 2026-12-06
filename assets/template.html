@@ -160,10 +160,13 @@
   #fuBox{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;font-size:12px}
   #fuBox .fut{font-weight:700;color:var(--ink2);margin-right:4px}
   #fuBox .fi{white-space:nowrap}
-  .acc td.nt{max-width:200px}  .dnote{font-size:11.5px;color:var(--ink2);background:#fff8e1;border:1px solid #ecd9a0;border-left:4px solid var(--a);border-radius:3px;padding:3px 10px;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .acc td.nt{max-width:200px}
+  .corr{color:var(--blue);font-weight:700;margin-left:1px}  .dnote{font-size:11.5px;color:var(--ink2);background:#fff8e1;border:1px solid #ecd9a0;border-left:4px solid var(--a);border-radius:3px;padding:3px 10px;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .dnote b{color:#8a5a00;margin-right:8px}
   .dnote span{margin-right:14px}
   .dnote span+span::before{content:"· ";color:#b8a070}
+  .estnote{font-size:11.5px;color:var(--ink2);margin:-4px 0 10px;padding:2px 0 2px 8px;border-left:3px solid var(--a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .estnote b{color:#8a5a00;margin-right:8px}
   .foot{position:absolute;left:22px;right:22px;bottom:9px;display:flex;gap:8px;align-items:center;font-size:11.5px;color:var(--ink2);border-top:1px solid var(--line);padding-top:5px}
   .foot .pg{margin-left:auto;font-variant-numeric:tabular-nums}
   .foot .warn{color:var(--r);font-weight:600}
@@ -192,10 +195,11 @@
   </div>
   <div class="headline" id="headline"></div>
   <div class="kpis" id="kpis"></div>
+  <div class="estnote" id="estnote" style="display:none"></div>
   <div class="row">
     <div class="blk"><h2>축종별 경영계획 대비 예상실적 <small>물량 톤 · 매출 억원 · 판가 원/kg</small></h2><table class="tbl" id="ledger"></table></div>
   </div>
-  <div class="blk" style="margin-bottom:12px"><h2>담당자별 월계획 대비 예상물량 <small id="barCap"></small></h2><div class="bars" id="bars"></div></div>
+  <div class="blk" style="margin-bottom:12px"><h2>담당자별 당월 실행계획 대비 예상물량 <small id="barCap"></small></h2><div class="bars" id="bars"></div></div>
   <div class="blk"><h2>핵심 메시지</h2><ol class="keys" id="summ"></ol></div>
   <div class="foot" id="f1"></div>
 </section></div>
@@ -214,7 +218,7 @@
     <div class="card3" style="border-top-color:var(--g)"><h3>기회 · 신규</h3><div id="opp"></div></div>
     <div class="card3" style="border-top-color:var(--blue)"><h3>시장 · 경쟁</h3><div id="mkt"></div></div>
   </div>
-  <div class="sec memo" style="padding-top:10px"><i class="clip"></i><h2 class="blk" style="padding-left:30px;border-left:0">계획 대비 거래처 상·하위 3 <small id="accCap"></small></h2>
+  <div class="sec memo" style="padding-top:10px"><i class="clip"></i><h2 class="blk" style="padding-left:30px;border-left:0">실행계획 대비 거래처 상·하위 3 <small id="accCap"></small></h2>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px"><table class="tbl acc" id="up"></table><table class="tbl acc" id="dn"></table></div></div>
   <div class="dnote" id="dnote" style="display:none"></div>
   <div class="foot" id="f2"></div>
@@ -258,11 +262,19 @@
     if(p!==null){var a=ang(p),tip=pt(a,r-4),b1=pt(a+90,3.2),b2=pt(a-90,3.2);s+='<polygon points="'+tip+' '+b1+' '+b2+'" fill="#1f2328"/>'}
     return s+'<circle cx="'+cx+'" cy="'+cy+'" r="5" fill="#c9a043" stroke="#6b4e16"/></svg>'}
   var K='';
-  K+='<div class="kpi dial '+sig(volPct)+'">'+dial(volPct)+'<div><div class="k"><i class="lamp '+sig(volPct)+'"></i>물량 달성률</div><div class="v">'+(volPct===null?'–':volPct.toFixed(1)+'%')+'</div><div class="d">예상 '+f(sub.volume&&sub.volume.forecast)+' / 계획 '+f(sub.volume&&sub.volume.plan)+'톤<br><span class="'+cls(sub.volume&&sub.volume.diff)+'">'+sg(sub.volume&&sub.volume.diff)+'톤</span>'+wl(WW.vol_chg,0,'톤')+'</div></div></div>';
-  K+='<div class="kpi '+sig(salPct)+'"><div class="k"><i class="lamp '+sig(salPct)+'"></i>매출 달성률</div><div class="v">'+(salPct===null?'–':salPct.toFixed(1)+'%')+'</div><div class="d">예상 '+f(eok(sub.sales&&sub.sales.forecast),1)+'억 / 계획 '+f(eok(sub.sales&&sub.sales.plan),1)+'억<br><span class="'+cls(sub.sales&&sub.sales.diff)+'">'+sg(eok(sub.sales&&sub.sales.diff),1)+'억</span>'+wl(eok(WW.sales_chg),1,'억')+'</div></div>';
+  K+='<div class="kpi dial '+sig(volPct)+'">'+dial(volPct)+'<div><div class="k"><i class="lamp '+sig(volPct)+'"></i>물량 달성률</div><div class="v">'+(volPct===null?'–':volPct.toFixed(1)+'%')+'</div><div class="d">예상 '+f(sub.volume&&sub.volume.forecast)+' / 경영계획 '+f(sub.volume&&sub.volume.plan)+'톤<br><span class="'+cls(sub.volume&&sub.volume.diff)+'">'+sg(sub.volume&&sub.volume.diff)+'톤</span>'+wl(WW.vol_chg,0,'톤')+'</div></div></div>';
+  K+='<div class="kpi '+sig(salPct)+'"><div class="k"><i class="lamp '+sig(salPct)+'"></i>매출 달성률</div><div class="v">'+(salPct===null?'–':salPct.toFixed(1)+'%')+'</div><div class="d">예상 '+f(eok(sub.sales&&sub.sales.forecast),1)+'억 / 경영계획 '+f(eok(sub.sales&&sub.sales.plan),1)+'억<br><span class="'+cls(sub.sales&&sub.sales.diff)+'">'+sg(eok(sub.sales&&sub.sales.diff),1)+'억</span>'+wl(eok(WW.sales_chg),1,'억')+'</div></div>';
   var pc=prDiff===null?'a':(prDiff>=0?'g':'r');
-  K+='<div class="kpi '+pc+'"><div class="k"><i class="lamp '+pc+'"></i>평균 판가 (원/kg)</div><div class="v">'+f(sub.price&&sub.price.forecast,1)+'</div><div class="d">계획 '+f(sub.price&&sub.price.plan,1)+'<br><span class="'+cls(prDiff)+'">'+sg(prDiff,1)+'원</span>'+wl(WW.price_chg,1,'원')+'</div></div>';
+  K+='<div class="kpi '+pc+'"><div class="k"><i class="lamp '+pc+'"></i>평균 판가 (원/kg)</div><div class="v">'+f(sub.price&&sub.price.forecast,1)+'</div><div class="d">경영계획 '+f(sub.price&&sub.price.plan,1)+'<br><span class="'+cls(prDiff)+'">'+sg(prDiff,1)+'원</span>'+wl(WW.price_chg,1,'원')+'</div></div>';
   $('kpis').innerHTML=K;
+
+  /* 예상물량 산출 방식 안내: 현재까지 출고량 ÷ 경과일 × 30일 */
+  var ED=n(V.elapsed_days), AS=V.as_of?new Date(V.as_of+'T00:00:00'):null, DIM=AS?new Date(AS.getFullYear(),AS.getMonth()+1,0).getDate():null;
+  var ACC=ED===null?'':(ED<=10?'월초 · 정확도 낮음':(ED<=20?'중순 · 정확도 보통':'월말 · 정확도 높음'));
+  if(ED!==null){$('estnote').style.display='';
+    $('estnote').innerHTML='<b>예상물량 산출</b>현재까지 출고량 ÷ 경과일 × 30일 (경과 '+ED+'일, '+ACC+')'+
+      (ED<=10?' · 거래처별 수치는 출고 1~2회에도 크게 달라짐':'')+
+      (DIM===31?' · 이번 달은 31일이라 예상이 약 3% 낮게 계산됨':'')}
 
   /* 축종 표 */
   var L='<tr><th>축종</th><th class="gs">물량 계획</th><th>예상</th><th>차이</th><th class="gs">매출 계획</th><th>예상</th><th>차이</th><th class="gs">판가 계획</th><th>예상</th><th>차이</th></tr>';
@@ -304,11 +316,12 @@
   function reason(s){var L=String(s||'').split('\n').map(function(x){return x.replace(/^[\s*\-·•]+/,'').trim()}).filter(Boolean);var r=L[0]||'';if(r.length<8&&L[1])r=r+' · '+L[1];return r.length>26?r.slice(0,25)+'…':r}
   var WM={};arr((D.wow||{}).accounts_all).forEach(function(x){WM[x.owner+'|'+x.account]=x.chg});
   function wchg(a){var k=a.owner+'|'+a.account;return (k in WM)?n(WM[k]):null}
-  function acc(list,title){return '<tr><th>'+title+'</th><th>계획</th><th>예상</th><th>차이</th><th>전주 대비</th></tr>'+
-    list.map(function(a){return '<tr><td><b>'+esc(a.account)+'</b> <span class="who">'+esc(a.owner)+'</span></td><td>'+f(a.plan)+'</td><td>'+f(a.forecast)+'</td><td class="'+cls(a.diff)+'">'+sg(a.diff)+'</td><td class="'+cls(wchg(a))+'" title="'+esc(a.note)+'">'+(wchg(a)===null?'–':sg(wchg(a))+'')+'</td></tr>'}).join('')}
+  function isC(a,k){return arr(a.corrected).indexOf(k)>=0}
+  function acc(list,title){return '<tr><th>'+title+'</th><th>실행계획</th><th>예상</th><th>차이</th><th>전주 대비</th></tr>'+
+    list.map(function(a){return '<tr><td><b>'+esc(a.account)+'</b> <span class="who">'+esc(a.owner)+'</span></td><td>'+f(a.plan)+(isC(a,'plan')?'<sup class="corr" title="보정.csv 적용">*</sup>':'')+'</td><td>'+f(a.forecast)+'</td><td class="'+cls(a.diff)+'">'+sg(a.diff)+'</td><td class="'+cls(wchg(a))+'" title="'+esc(a.note)+'">'+(wchg(a)===null?'–':sg(wchg(a))+'')+'</td></tr>'}).join('')}
   $('up').innerHTML=acc(accs.slice().sort(function(a,b){return b.diff-a.diff}).slice(0,3),'증가 상위');
   $('dn').innerHTML=acc(accs.slice().sort(function(a,b){return a.diff-b.diff}).slice(0,3),'감소 상위');
-  $('accCap').textContent=(V.sheet||'')+' 예상실적 − 월계획, 톤';
+  $('accCap').textContent=(V.sheet||'')+' 예상 − 당월 실행계획, 톤'+(ED!==null?' · 예상은 경과 '+ED+'일 기준 환산':'')+(arr(D.corrections).length?' · * 보정 값':'');
 
   /* 지난주 안건 후속 */
   var FU=I&&I.followups?arr(I.followups):[];

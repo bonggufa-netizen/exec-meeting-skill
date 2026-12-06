@@ -67,7 +67,17 @@ if ($C.division -and $P.division) {
   $big = @($C.wow.accounts_up + $C.wow.accounts_down | Where-Object { [math]::Abs($_.chg) -ge 100 } | ForEach-Object { "$($_.account) {0:+0;-0}톤" -f $_.chg })
   Chk 'W5' '거래처 예상물량 주간 변동 100톤 미만' 'WARN' ($big.Count -eq 0) ($big -join ', ')
   Chk 'W6' '신규/이탈 거래처' 'INFO' ((@($C.wow.accounts_new).Count + @($C.wow.accounts_gone).Count) -eq 0) ("신규: $(@($C.wow.accounts_new) -join ', ') / 이탈: $(@($C.wow.accounts_gone) -join ', ')")
-}
+  # W7: 같은 거래처의 축종이 전주와 다름 → 엑셀 양식의 줄 밀림·입력 오류 의심
+  $pm7 = @{}; foreach ($a in $P.division.accounts) { $pm7[$a.owner + '|' + $a.account] = $a.species }
+  $sc = @(); foreach ($a in $C.division.accounts) { $k = $a.owner + '|' + $a.account; if ($pm7.ContainsKey($k) -and $pm7[$k] -and $a.species -and $pm7[$k] -ne $a.species) { $sc += "$($a.account) $($pm7[$k])→$($a.species)" } }
+  Chk 'W7' '거래처 축종이 전주와 동일(다르면 엑셀 줄 밀림 의심)' 'WARN' ($sc.Count -eq 0) ($sc -join ', ')
+  # W8: 계획이 전월 실적과 4배 이상 차이(보정 적용 후 기준) → 계획 값 바뀜 의심
+  $pa = @(); foreach ($a in $C.division.accounts) { if ($null -ne $a.plan -and $null -ne $a.prev) { $hi = [math]::Max($a.plan, $a.prev); $lo = [math]::Min($a.plan, $a.prev); if ($hi -ge 100 -and $lo -gt 0 -and $hi / $lo -ge 4) { $pa += "$($a.account) 전월 $($a.prev)→계획 $($a.plan)" } } }
+  Chk 'W8' '계획이 전월 실적과 4배 이상 차이 나지 않음(보정 후)' 'WARN' ($pa.Count -eq 0) ($pa -join ', ')}
+
+# 보정 내역
+$cl = @($C.corrections | Where-Object { $_ } | ForEach-Object { "$($_.account) $($_.field) $($_.from)→$($_.to)" })
+Chk 'C1' '보정.csv 적용 내역' 'INFO' ($cl.Count -eq 0) ($(if ($cl.Count) { $cl -join ', ' } else { '없음' }))
 
 # 렌더링 (두 시점, insights 없이 → 자동 요약 경로까지 검증)
 foreach ($pair in @(@('cur', $cur, $rd), @('prev', $prv, $pd))) {
