@@ -230,20 +230,20 @@ function Read-Corrections([string[]]$paths) {
   }
   return , $list
 }
-function Apply-Corrections($div, [string]$month, $corr) {
+function Apply-Corrections($div, [string]$month, $corr, [switch]$Quiet) {
   $applied = @()
   if (-not $div -or -not $corr) { return $applied }
   foreach ($c in $corr) {
     if ($c.month -and $c.month -ne $month) { continue }
     $f = $CorrFieldMap[$c.field]
-    if (-not $f) { [void]$warn.Add("보정.csv: 알 수 없는 항목 '$($c.field)' ($($c.account)) — 계획·예상·실적·전월·축종 중 하나") ; continue }
+    if (-not $f) { if (-not $Quiet) { [void]$warn.Add("보정.csv: 알 수 없는 항목 '$($c.field)' ($($c.account)) — 계획·예상·실적·전월·축종 중 하나") }; continue }
     $hits = @($div.accounts | Where-Object { (Norm $_.account) -eq (Norm $c.account) -and (-not $c.owner -or (Norm $_.owner) -eq (Norm $c.owner)) })
-    if ($hits.Count -ne 1) { [void]$warn.Add(("보정.csv: '{0}{1}' 거래처를 {2} — 보정 미적용" -f $(if ($c.owner) { "$($c.owner)/" } else { '' }), $c.account, $(if ($hits.Count) { "$($hits.Count)곳에서 찾음(담당자 지정 필요)" } else { '찾지 못함' }))); continue }
+    if ($hits.Count -ne 1) { if (-not $Quiet) { [void]$warn.Add(("보정.csv: '{0}{1}' 거래처를 {2} — 보정 미적용" -f $(if ($c.owner) { "$($c.owner)/" } else { '' }), $c.account, $(if ($hits.Count) { "$($hits.Count)곳에서 찾음(담당자 지정 필요)" } else { '찾지 못함' }))) }; continue }
     $a = $hits[0]; $old = $a.$f
     if ($f -eq 'species') { $a.species = (Norm $c.value) }
     else {
       $nv = Num $c.value
-      if ($null -eq $nv) { [void]$warn.Add("보정.csv: '$($c.account)' $($c.field) 값 '$($c.value)'이 숫자가 아님 — 보정 미적용"); continue }
+      if ($null -eq $nv) { if (-not $Quiet) { [void]$warn.Add("보정.csv: '$($c.account)' $($c.field) 값 '$($c.value)'이 숫자가 아님 — 보정 미적용") }; continue }
       $d = $nv - $(if ($null -ne $old) { $old } else { 0 })
       $a.$f = $nv
       if ($f -in @('plan', 'forecast', 'actual')) {
@@ -258,6 +258,21 @@ function Apply-Corrections($div, [string]$month, $corr) {
     $applied += [pscustomobject][ordered]@{ owner = $a.owner; account = $a.account; field = $c.field; from = $old; to = $c.value; reason = $c.reason; source = "$($c.folder)\$($c.file)" }
   }
   return $applied
+}
+# ---------- 예상물량 산식 통일 (2026-12-13 사용자 정의) ----------
+# 예상 = 거래처 실적(기준일까지) ÷ 경과일 × 그 달 일수(12월 31일). 엑셀 양식은 ×30이므로 추출 후 다시 계산한다.
+function Normalize-Forecast($div) {
+  if (-not $div -or -not $div.elapsed_days -or -not $div.as_of) { return }
+  $dt = [datetime]::ParseExact("$($div.as_of)".Substring(0, 10), 'yyyy-MM-dd', $null)
+  $md = [DateTime]::DaysInMonth($dt.Year, $dt.Month); $ed = [double]$div.elapsed_days
+  foreach ($a in @($div.accounts)) {
+    if ($a.PSObject.Properties['corrected'] -and (@($a.corrected) -contains 'forecast')) { continue }
+    if ($null -ne $a.actual) { $a.forecast = [math]::Round($a.actual / $ed * $md, 3); if ($null -ne $a.plan) { $a.diff = [math]::Round($a.forecast - $a.plan, 3) } }
+  }
+  foreach ($o in @($div.owners)) { if ($null -ne $o.actual) { $o.forecast = [math]::Round($o.actual / $ed * $md, 3) } }
+  $tot = @($div.owners | Where-Object { $_.species -eq '합계' })
+  if ($div.total -and $tot.Count) { $div.total.forecast = [math]::Round(($tot | Measure-Object forecast -Sum).Sum, 3) }
+  $div | Add-Member -NotePropertyName forecast_days -NotePropertyValue $md -Force
 }
 # ---------- 실행 ----------
 $out = [ordered]@{
@@ -361,11 +376,174 @@ try {
       if (-not $prevDiv) { [void]$warn.Add("전주 비교 제한: 사업부문 전주 주차 시트를 찾지 못했습니다(월초). 임원회의 전주 시트만 비교합니다.") }
     }
   }
+  # ---- 사업부문 통합 파일이 없을 때 (2026-12-13): 담당자 파일 합산 + ERP 실적 파일 보충 ----
+  #  · 담당자 파일(주차 시트가 있는 양식): 담당자마다 '자기 실적이 채워진' 파일의 행을 가져온다
+  #  · 양식 실적이 없는 담당자: ERP 실적 파일(판매량 kg·농장명·영업그룹)로 실적을 채우고,
+  #    실행계획·축종은 지난주 히스토리(history\<회의일-7>\data.json) 기준, 예상 = 실적 ÷ 경과일 × 30
+  if (-not $divFile) {
+    $sat = $rd.AddDays(-2); $wn = [math]::Ceiling($sat.Day / 7)
+    $forms = @(); $erpRows = @()
+    foreach ($f in $teamFiles) {
+      $wb = $xl.Workbooks.Open($f.FullName, 0, $true)
+      $ws = $null; foreach ($s in $wb.Worksheets) { if ($s.Name -match "(^|\D)$wn\s*주차") { $ws = $s } }
+      if ($ws) {
+        $pp = Parse-Division $ws
+        if (@($pp.owners).Count) { $forms += [pscustomobject]@{ file = $f.Name; p = $pp } }
+      } else {
+        foreach ($s in $wb.Worksheets) {
+          $v = Get-Grid $s; $hr = Find-Row $v 0 '판매량'
+          if (-not $hr) { continue }
+          $cO = Find-Col $v $hr '담당자'; $cG = Find-Col $v $hr '영업그룹'; $cF = Find-Col $v $hr '농장명'; $cQ = Find-Col $v $hr '판매량'; $cS = Find-Col $v $hr '매출액'
+          for ($i = $hr + 1; $i -le $v.GetLength(0); $i++) {
+            $o = Txt (G $v $i $cO); $fm = Txt (G $v $i $cF)
+            if (-not $o -or -not $fm -or $fm -eq '농장명' -or $o -eq '담당자') { continue }
+            $q = Num (G $v $i $cQ); if ($null -eq $q) { $q = 0 }
+            $erpRows += [pscustomobject]@{ owner = $o; group = (Txt (G $v $i $cG)); farm = $fm; ton = [math]::Round($q / 1000, 3); sales = (Num (G $v $i $cS)); file = $f.Name }
+          }
+        }
+      }
+      $wb.Close($false)
+    }
+    if ($forms.Count) {
+      $base = ($forms | Sort-Object { @($_.p.owners | Where-Object { $_.species -eq '합계' }).Count } -Descending | Select-Object -First 1).p
+      $ownerNames = @($base.owners | Where-Object { $_.species -eq '합계' } | ForEach-Object { $_.owner })
+      $mOwners = @(); $mAcc = @(); $mNb = @(); $noData = @()
+      foreach ($on in $ownerNames) {
+        $best = $null; $bestA = 0
+        foreach ($fx in $forms) {
+          $tt = $fx.p.owners | Where-Object { $_.owner -eq $on -and $_.species -eq '합계' } | Select-Object -First 1
+          if ($tt -and $null -ne $tt.actual -and $tt.actual -gt $bestA) { $bestA = $tt.actual; $best = $fx }
+        }
+        $src = $(if ($best) { $best.p } else { $base })
+        if (-not $best) { $noData += $on }
+        $mOwners += @($src.owners | Where-Object { $_.owner -eq $on })
+        $mAcc += @($src.accounts | Where-Object { $_.owner -eq $on })
+        $mNb += @($src.new_biz | Where-Object { $_.owner -eq $on })
+      }
+      # 지난주 히스토리 (계획 참고 + 전주 비교)
+      $histDiv = $null
+      $hp = Join-Path $PSScriptRoot ("..\history\" + $rd.AddDays(-7).ToString('yyyyMMdd') + "\data.json")
+      if (Test-Path -LiteralPath $hp) { $histDiv = (Get-Content -LiteralPath $hp -Raw -Encoding UTF8 | ConvertFrom-Json).division }
+      $ed = $base.elapsed_days
+      foreach ($on in $noData) {
+        $rows = @($erpRows | Where-Object { (Norm $_.owner) -eq (Norm $on) })
+        if (-not $rows.Count) { [void]$warn.Add("$on 실적 없음: 담당자 파일·ERP 파일 모두에서 찾지 못함 (실행계획만 표시)"); continue }
+        if (-not $histDiv) { [void]$warn.Add("$on 실적은 ERP 파일에 있으나 지난주 히스토리가 없어 거래처 매칭 불가"); continue }
+        $pAcc = @($histDiv.accounts | Where-Object { $_.owner -eq $on })
+        $sum = @{}; foreach ($a in $pAcc) { $sum[$a.account] = 0.0 }
+        $left = @()
+        foreach ($x in $rows) {
+          $hit = $pAcc | Where-Object { (Norm $_.account) -eq (Norm $x.farm) -or (Norm ($_.account -replace '\(.*$', '')) -eq (Norm ($x.farm -replace '\(.*$', '')) } | Select-Object -First 1
+          if ($hit) { $sum[$hit.account] += $x.ton } else { $left += $x }
+        }
+        $left2 = @()
+        foreach ($x in $left) {
+          $hit = $pAcc | Where-Object { (Norm $_.account) -eq (Norm $x.group) } | Select-Object -First 1
+          if ($hit) { $sum[$hit.account] += $x.ton } else { $left2 += $x }
+        }
+        $newAcc = @()
+        foreach ($a in $pAcc) {
+          $act = [math]::Round($sum[$a.account], 3); $fc = $(if ($ed) { [math]::Round($act / $ed * [DateTime]::DaysInMonth($sat.Year, $sat.Month), 3) } else { $null })
+          $newAcc += [pscustomobject][ordered]@{ team = $a.team; owner = $on; species = $a.species; account = $a.account; prev = $a.prev; plan = $a.plan; actual = $act; forecast = $fc; diff = $(if ($null -ne $a.plan -and $null -ne $fc) { [math]::Round($fc - $a.plan, 3) } else { $null }); note = '' }
+        }
+        foreach ($x in ($left2 | Where-Object { $_.ton -gt 0 })) {
+          $fc = $(if ($ed) { [math]::Round($x.ton / $ed * [DateTime]::DaysInMonth($sat.Year, $sat.Month), 3) } else { $null })
+          $newAcc += [pscustomobject][ordered]@{ team = ''; owner = $on; species = ''; account = $x.farm; prev = $null; plan = $null; actual = $x.ton; forecast = $fc; diff = $null; note = '' }
+          [void]$warn.Add(("ERP 농장 '{0}'({1:N1}톤)이 지난주 {2} 거래처와 매칭되지 않아 신규로 표시" -f $x.farm, $x.ton, $on))
+        }
+        $team0 = ($mOwners | Where-Object { $_.owner -eq $on } | Select-Object -First 1).team
+        $newOwn = @()
+        foreach ($ho in @($histDiv.owners | Where-Object { $_.owner -eq $on })) {
+          $grp = $(if ($ho.species -eq '합계') { $newAcc } else { @($newAcc | Where-Object { (Norm $_.species) -eq (Norm $ho.species) }) })
+          $act = [math]::Round(($grp | Measure-Object actual -Sum).Sum + 0, 3); $fc = [math]::Round(($grp | Measure-Object forecast -Sum).Sum + 0, 3)
+          $newOwn += [pscustomobject][ordered]@{ team = $team0; owner = $on; species = $ho.species; biz_plan = $ho.biz_plan; plan = $ho.plan; actual = $act; forecast = $fc }
+        }
+        $mOwners = @($mOwners | Where-Object { $_.owner -ne $on }) + $newOwn
+        $mAcc = @($mAcc | Where-Object { $_.owner -ne $on }) + $newAcc
+        [void]$warn.Add(("참고: {0} 실적은 ERP 파일({1}, 판매량 {2:N0}톤), 실행계획은 지난주 자료 기준" -f $on, $rows[0].file, (($rows | Measure-Object ton -Sum).Sum)))
+      }
+      # 담당자 순서 유지
+      $ordered = @(); foreach ($on in $ownerNames) { $ordered += @($mOwners | Where-Object { $_.owner -eq $on }) }
+      $tot = @($ordered | Where-Object { $_.species -eq '합계' })
+      $out.division = [pscustomobject][ordered]@{
+        sheet = "$($base.sheet) (담당자 파일 합산)"; title = $base.title; as_of = $base.as_of; elapsed_days = $base.elapsed_days; prev_label = $base.prev_label
+        owners = $ordered
+        total = [pscustomobject][ordered]@{ biz_plan = [math]::Round(($tot | Measure-Object biz_plan -Sum).Sum, 3); plan = [math]::Round(($tot | Measure-Object plan -Sum).Sum, 3); actual = [math]::Round(($tot | Measure-Object actual -Sum).Sum, 3); forecast = [math]::Round(($tot | Measure-Object forecast -Sum).Sum, 3) }
+        accounts = $mAcc; new_biz = $mNb
+      }
+      $warn.Remove("'주간단위실적(사업부문)' 엑셀을 찾지 못했습니다.")
+      [void]$warn.Add(("참고: 사업부문 통합 파일 없음 — 담당자 파일 {0}개 합산" -f $forms.Count))
+
+      # ---- (2026-12-13) 사업부문 ERP 실적 + 12월 계획 파일이 있으면: 실적 = ERP, 계획·축종 = 계획 파일 ----
+      #  · ERP 파일: '판매량' 열이 있고 담당자 3명 이상을 담은 파일(사업부문 전체). 판매량 kg → 톤
+      #  · 계획 파일: 주차 시트가 있고 실적이 모두 0인 양식(예: '12월_주간단위실적_수정v2') — 담당자·거래처 실행계획이 들어 있음
+      #  · 거래처 메모·신규활동: 담당자 본인 양식(위 합산 결과)에서 가져옴
+      $erpWide = @($erpRows | Group-Object file | Where-Object { @($_.Group | Select-Object -ExpandProperty owner -Unique).Count -ge 3 } | Sort-Object Count -Descending | Select-Object -First 1)
+      $planForm = $forms | Where-Object { (($_.p.owners | Where-Object { $_.species -eq '합계' } | Measure-Object actual -Sum).Sum + 0) -eq 0 } | Sort-Object { @($_.p.accounts).Count } -Descending | Select-Object -First 1
+      if ($erpWide.Count -and $planForm) {
+        $eRows = @($erpWide[0].Group); $pd = $planForm.p; $ed = $base.elapsed_days
+        $acc2 = @(); $usedRow = @{}
+        $keyOf = { param($s) Norm ("$s" -replace '\(.*$', '') }
+        foreach ($a in @($pd.accounts)) {
+          $acc2 += [pscustomobject][ordered]@{ team = $a.team; owner = $a.owner; species = $a.species; account = $a.account; prev = $a.prev; plan = $a.plan; actual = 0.0; forecast = $null; diff = $null; note = '' }
+        }
+        # 1차: 거래처명 완전 일치 (같은 담당자)
+        $exactHit = @{}   # ERP에 같은 이름 행이 있는 거래처 → 괄호 앞 이름으로 다른 농장을 끌어오지 않음
+        foreach ($x in $eRows) {
+          $hit = $acc2 | Where-Object { $_.owner -eq $x.owner -and (Norm $_.account) -eq (Norm $x.farm) } | Select-Object -First 1
+          if ($hit) { $hit.actual = [math]::Round($hit.actual + $x.ton, 3); $usedRow["$($x.owner)|$($x.farm)"] = $true; $exactHit["$($hit.owner)|$($hit.account)"] = $true }
+        }
+        # 1.5차: 괄호 앞 이름 일치 — 같은 담당자 안에서 그 이름의 거래처가 하나뿐일 때만 (예: 'A농장(B_육성사)' → 'A농장(B)')
+        foreach ($x in $eRows) {
+          if ($usedRow.ContainsKey("$($x.owner)|$($x.farm)")) { continue }
+          $cand = @($acc2 | Where-Object { $_.owner -eq $x.owner -and (& $keyOf $_.account) -eq (& $keyOf $x.farm) -and -not $exactHit.ContainsKey("$($_.owner)|$($_.account)") })
+          if ($cand.Count -eq 1) { $cand[0].actual = [math]::Round($cand[0].actual + $x.ton, 3); $usedRow["$($x.owner)|$($x.farm)"] = $true }
+        }
+        # 2차: 영업그룹 이름 = 거래처 이름 (예: ERP 농장 '가'·'나'의 영업그룹 'X' → 계획 거래처 'X')
+        foreach ($x in $eRows) {
+          if ($usedRow.ContainsKey("$($x.owner)|$($x.farm)") -or -not $x.group) { continue }
+          $hit = $acc2 | Where-Object { $_.owner -eq $x.owner -and (Norm $_.account) -eq (Norm $x.group) -and -not $exactHit.ContainsKey("$($_.owner)|$($_.account)") } | Select-Object -First 1
+          if ($hit) { $hit.actual = [math]::Round($hit.actual + $x.ton, 3); $usedRow["$($x.owner)|$($x.farm)"] = $true }
+        }
+        # 3차: 계획에 없는 ERP 농장(판매량 있음) → 신규로 추가
+        foreach ($x in $eRows) {
+          if ($usedRow.ContainsKey("$($x.owner)|$($x.farm)") -or $x.ton -le 0) { continue }
+          $acc2 += [pscustomobject][ordered]@{ team = ''; owner = $x.owner; species = ''; account = $x.farm; prev = $null; plan = $null; actual = $x.ton; forecast = $null; diff = $null; note = '' }
+          [void]$warn.Add(("참고: ERP 농장 '{0}'({1}, {2:N1}톤)이 계획 파일에 없어 계획 없이 표시" -f $x.farm, $x.owner, $x.ton))
+        }
+        foreach ($a in $acc2) {
+          $a.forecast = $(if ($ed) { [math]::Round($a.actual / $ed * [DateTime]::DaysInMonth($sat.Year, $sat.Month), 3) } else { $null })
+          $a.diff = $(if ($null -ne $a.plan -and $null -ne $a.forecast) { [math]::Round($a.forecast - $a.plan, 3) } else { $null })
+          $m = $mAcc | Where-Object { $_.owner -eq $a.owner -and (Norm $_.account) -eq (Norm $a.account) -and $_.note } | Select-Object -First 1
+          if (-not $m) { $m = $mAcc | Where-Object { (& $keyOf $_.account) -eq (& $keyOf $a.account) -and $_.note } | Select-Object -First 1 }
+          if ($m) { $a.note = $m.note }
+        }
+        $own2 = @()
+        foreach ($o in @($pd.owners)) {
+          $grp = $(if ($o.species -eq '합계') { @($acc2 | Where-Object { $_.owner -eq $o.owner }) } else { @($acc2 | Where-Object { $_.owner -eq $o.owner -and (Norm $_.species) -eq (Norm $o.species) }) })
+          $own2 += [pscustomobject][ordered]@{ team = $o.team; owner = $o.owner; species = $o.species; biz_plan = $o.biz_plan; plan = $o.plan; actual = [math]::Round(($grp | Measure-Object actual -Sum).Sum + 0, 3); forecast = [math]::Round(($grp | Measure-Object forecast -Sum).Sum + 0, 3) }
+        }
+        $tot2 = @($own2 | Where-Object { $_.species -eq '합계' })
+        $out.division = [pscustomobject][ordered]@{
+          sheet = "$($pd.sheet) (실적 ERP·계획 파일)"; title = $base.title; as_of = $base.as_of; elapsed_days = $ed; prev_label = $pd.prev_label
+          owners = $own2
+          total = [pscustomobject][ordered]@{ biz_plan = [math]::Round(($tot2 | Measure-Object biz_plan -Sum).Sum, 3); plan = [math]::Round(($tot2 | Measure-Object plan -Sum).Sum, 3); actual = [math]::Round(($tot2 | Measure-Object actual -Sum).Sum, 3); forecast = [math]::Round(($tot2 | Measure-Object forecast -Sum).Sum, 3) }
+          accounts = $acc2; new_biz = $mNb
+        }
+        # 합산 방식 안내는 ERP 방식 안내로 교체
+        foreach ($w in @($warn | Where-Object { "$_" -like '참고: 사업부문 통합 파일 없음*' -or "$_" -like '참고: * 실적은 ERP 파일(*' -or "$_" -like 'ERP 농장 *지난주*' -or "$_" -like '* 실적 없음: *' })) { $warn.Remove($w) }
+        $eSum = ($eRows | Measure-Object ton -Sum).Sum
+        [void]$warn.Add(("참고: 사업부문 실적은 ERP({0}, 판매량 {1:N0}톤), 실행계획은 '{2}' 기준" -f $erpWide[0].Name, $eSum, $planForm.file))
+      }
+      if ($histDiv) { $prevDiv = $histDiv; $prevDiv | Add-Member -NotePropertyName sheet -NotePropertyValue ("지난주 보고본(history " + $rd.AddDays(-7).ToString('yyyyMMdd') + ")") -Force }
+    }
+  }
   # 보정 적용 (이번 주 / 전주 각각 해당 달 기준)
   $corrCur = Read-Corrections @((Join-Path $RootDir '보정.csv'), $(if ($UsedWeekDir) { Join-Path $DataDir '보정.csv' } else { $null }))
   $corrPrev = Read-Corrections @((Join-Path $RootDir '보정.csv'), $(if ($PrevDir -and $PrevDir -ne $RootDir) { Join-Path $PrevDir '보정.csv' } else { $null }))
   $out.corrections = @(Apply-Corrections $out.division $rd.AddDays(-2).ToString('yyyy-MM') $corrCur)
-  [void](Apply-Corrections $prevDiv $rd.AddDays(-9).ToString('yyyy-MM') $corrPrev)
+  [void](Apply-Corrections $prevDiv $rd.AddDays(-9).ToString('yyyy-MM') $corrPrev -Quiet)   # 전주는 비교용 — 못 찾아도 경고하지 않음(담당자 이관 등)
+  Normalize-Forecast $out.division; Normalize-Forecast $prevDiv   # 예상 = 실적 ÷ 경과일 × 그 달 일수 (전주도 같은 산식으로 맞춰 비교)
   if ($out.corrections.Count) { [void]$warn.Add(("참고: 보정 {0}건 적용 ({1})" -f $out.corrections.Count, (($out.corrections | ForEach-Object { "$($_.account) $($_.field) $($_.from)→$($_.to)" }) -join ', '))) }
   foreach ($f in $teamFiles) {
     $wb = $xl.Workbooks.Open($f.FullName, 0, $true)

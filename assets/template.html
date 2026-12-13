@@ -170,7 +170,9 @@
   .foot{position:absolute;left:22px;right:22px;bottom:9px;display:flex;gap:8px;align-items:center;font-size:11.5px;color:var(--ink2);border-top:1px solid var(--line);padding-top:5px}
   .foot .pg{margin-left:auto;font-variant-numeric:tabular-nums}
   .foot .warn{color:var(--r);font-weight:600}
-  .foot .note{color:#8a5a00}
+  .foot .note{color:#8a5a00;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1 1 auto}
+  .foot>span{flex:none}
+  .foot>span.note,.foot>span.warn{flex:1 1 auto;min-width:0}
 
   @media print{
     @page{size:A4 landscape;margin:0}
@@ -268,13 +270,15 @@
   K+='<div class="kpi '+pc+'"><div class="k"><i class="lamp '+pc+'"></i>평균 판가 (원/kg)</div><div class="v">'+f(sub.price&&sub.price.forecast,1)+'</div><div class="d">경영계획 '+f(sub.price&&sub.price.plan,1)+'<br><span class="'+cls(prDiff)+'">'+sg(prDiff,1)+'원</span>'+wl(WW.price_chg,1,'원')+'</div></div>';
   $('kpis').innerHTML=K;
 
-  /* 예상물량 산출 방식 안내: 현재까지 출고량 ÷ 경과일 × 30일 */
+  /* 예상물량 산출 방식 안내: 거래처 실적 ÷ 경과일 × 그 달 일수 (extract.ps1이 계산한 일수 = V.forecast_days) */
   var ED=n(V.elapsed_days), AS=V.as_of?new Date(V.as_of+'T00:00:00'):null, DIM=AS?new Date(AS.getFullYear(),AS.getMonth()+1,0).getDate():null;
+  var FD=n(V.forecast_days)||30;
   var ACC=ED===null?'':(ED<=10?'월초 · 정확도 낮음':(ED<=20?'중순 · 정확도 보통':'월말 · 정확도 높음'));
   if(ED!==null){$('estnote').style.display='';
-    $('estnote').innerHTML='<b>예상물량 산출</b>현재까지 출고량 ÷ 경과일 × 30일 (경과 '+ED+'일, '+ACC+')'+
+    $('estnote').innerHTML='<b>예상물량 산출</b>거래처 실적 ÷ '+ED+'일 × '+FD+'일 ('+ACC+')'+
       (ED<=10?' · 거래처별 수치는 출고 1~2회에도 크게 달라짐':'')+
-      (DIM===31?' · 이번 달은 31일이라 예상이 약 3% 낮게 계산됨':'')}
+      (DIM&&FD<DIM?' · 이번 달은 '+DIM+'일이라 예상이 약 '+Math.round((DIM-FD)/DIM*100)+'% 낮게 계산됨':'')+
+      ' · 전체·축종 수치는 임원회의 엑셀 기준'}
 
   /* 축종 표 */
   var L='<tr><th>축종</th><th class="gs">물량 계획</th><th>예상</th><th>차이</th><th class="gs">매출 계획</th><th>예상</th><th>차이</th><th class="gs">판가 계획</th><th>예상</th><th>차이</th></tr>';
@@ -334,7 +338,7 @@
   /* 하단 */
   var W=arr(D.warnings),q=I&&I.quality&&I.quality.score?' · 내용 품질점수 '+esc(I.quality.score)+'/10':'';
   var WR=W.filter(function(x){return String(x).indexOf('참고')!==0}), lampC=WR.length?'r':(W.length?'a':'g');
-  function foot(id,pg){$(id).innerHTML='<i class="lamp '+lampC+'"></i>'+(W.length?'<span class="'+(WR.length?'warn':'note')+'">'+esc(W.join(' | '))+'</span>':'<span>데이터 점검 이상 없음</span>')+
+  function foot(id,pg){$(id).innerHTML='<i class="lamp '+lampC+'"></i>'+(W.length?(WR.length?'<span class="warn">'+esc(W.join(' | '))+'</span>':'<span class="note" title="'+esc(W.join(' | '))+'">참고 '+W.length+'건: '+esc(W.map(function(x){return String(x).replace(/^참고:\s*/,'')}).join(' · '))+'</span>'):'<span>데이터 점검 이상 없음</span>')+
     '<span>· 엑셀 '+arr(D.sources).length+'개 분석'+q+'</span><span class="pg">'+pg+' / 2</span>'}
   foot('f1',1);foot('f2',2);
 

@@ -10,3 +10,6 @@ test_report.md
 
 # 단, 템플릿은 포함
 !assets/*.html
+
+# 조직·담당자 실명 (로컬 전용)
+local_org.md
