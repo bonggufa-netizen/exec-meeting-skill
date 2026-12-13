@@ -39,7 +39,8 @@ git clone https://github.com/bonggufa-netizen/exec-meeting-skill.git "$env:USERP
 ```
 
 설치 후 Claude Code를 새로 열면 스킬 목록에 `exec-meeting`이 나타납니다.
-n> **조직·담당자 정보(`local_org.md`)는 GitHub에 없습니다.** 실명이 들어 있어 로컬 전용으로 둡니다. 다른 PC에서는 스킬 폴더에 `local_org.md`를 만들어 팀·담당자 구성을 적어 주세요(예: `- **조직**: 사업본부(○○) · 사업1팀(○○·○○) · 사업2팀(○○·○○·○○)`).
+
+> **조직·담당자 정보(`local_org.md`)는 GitHub에 없습니다.** 실명이 들어 있어 로컬 전용으로 둡니다. 다른 PC에서는 스킬 폴더에 `local_org.md`를 만들어 팀·담당자 구성을 적어 주세요(예: `- **조직**: 사업본부(○○) · 사업1팀(○○·○○) · 사업2팀(○○·○○·○○)`).
 
 ---
 
